@@ -416,17 +416,15 @@ static int cs_4208_resume(struct hda_codec *codec)
 	 * skip the ~1000-verb replay there: power_state is PMSG_ON during a
 	 * plain runtime resume and PMSG_RESUME/RESTORE after S3/S4 (also for
 	 * a deferred first wake after sleep, via hda_codec_pm_complete()). */
-	if (codec->core.dev.power.power_state.event != PM_EVENT_ON) {
-		setup_a1534(codec);
-		play_a1534(codec);
-	}
-
 	err = cs_4208_init_explicit(codec);
 	if (err < 0)
 		return err;
 
 	snd_hda_regmap_sync(codec);
+	setup_a1534(codec);
+	play_a1534(codec);
 	return 0;
+
 }
 
 // real def is CONFIG_PM
