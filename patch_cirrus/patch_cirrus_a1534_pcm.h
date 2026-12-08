@@ -7,6 +7,7 @@ static unsigned int cs4208_cur_stream_tag;	/* running PCM stream tag (0 = none) 
 static unsigned int cs4208_cur_format;		/* running PCM HDA format word */
 static int cs4208_cur_hp = -1;			/* last HP jack state (-1 = unknown) */
 static struct snd_pcm_substream *cs4208_cur_substream;
+static bool cs4208_jackpoll_owned;		/* true when we set jackpoll_interval */
 struct hda_cvt_setup {
 	hda_nid_t nid;
 	u8 stream_tag;
@@ -35,6 +36,9 @@ static u32 cs4208_boot_pincfg[CS4208_PIN_COUNT];
 static u16 cs4208_boot_coefs[CS4208_COEF_COUNT];
 static u8 cs4208_boot_cvt0a_ch = 0x03;
 
+static void cs_4208_invalidate_cvt(struct hda_codec *codec, hda_nid_t nid,
+				   bool clear_active);
+static void cs_4208_apply_route(struct hda_codec *codec, int hp);
 static void cs_4208_hp_jack_callback(struct hda_codec *codec,
 				     struct hda_jack_callback *cb);
 
@@ -154,20 +158,45 @@ static int cs_4208_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 					struct snd_pcm_substream *substream)
 {
 	struct cs_spec *spec = codec->spec;
+	int hp;
 	codec_dbg(codec, "cs_4208_playback_pcm_prepare start");
-	struct hda_cvt_setup *p;
+	/* Force a fresh sense (jackpoll is off while idle) and sync hinfo->nid
+	 * in case the jack switched mid-stream or across sleep without pcm_open. */
+	snd_hda_jack_set_dirty_all(codec);
+	hp = snd_hda_jack_detect(codec, 0x10);
+	if (hp != cs4208_cur_hp) {
+		cs4208_cur_hp = hp;
+		cs4208_cur_stream_tag = 0;
+		cs_4208_apply_route(codec, hp);
+		snd_hda_jack_report_sync(codec);
+	}
+	hinfo->nid = hp ? 0x02 : 0x04;
 
 	cs4208_cur_stream_tag = stream_tag;	/* cache for live jack re-pointing */
 	cs4208_cur_format = format;
-	p = get_hda_cvt_setup_4208(codec, hinfo->nid);
-	if (p) {
-		p->stream_tag = 0;
-		p->channel_id = 0;
-		p->format_id = 0;
-	}
+	/* play_a1534_fmt()/headphones_a1534() program converters directly behind
+	 * HDA core's cache; invalidate so setup_stream always writes live format. */
+	cs_4208_invalidate_cvt(codec, hinfo->nid, false);
 	snd_hda_codec_setup_stream(codec, hinfo->nid, stream_tag, 0, format);
-	if (!cs4208_cur_hp)
-		cs_4208_play_speakers(codec, (format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
+	if (hinfo->nid == 0x04) {
+		/* Program 0x0a 16/24-bit 4-ch TDM format and bind it to the live
+		 * stream_tag (play_a1534_fmt() hardcodes stream tag 1). */
+		cs_4208_play_speakers(codec, (format & 0x70) == 0x30 ?
+					     0x00004033 : 0x00004013);
+		if (stream_tag)
+			snd_hda_codec_write(codec, 0x0a, 0,
+					    AC_VERB_SET_CHANNEL_STREAMID,
+					    stream_tag << 4);
+	}
+	/* Poll 0x10 only while playing (pin 0x10 unsol is unreliable while
+	 * active on MacBook10,1) so idle runtime PM power_save still works. */
+	if (!READ_ONCE(codec->jackpoll_interval)) {
+		unsigned long interval = msecs_to_jiffies(1000);
+
+		cs4208_jackpoll_owned = true;
+		WRITE_ONCE(codec->jackpoll_interval, interval);
+		schedule_delayed_work(&codec->jackpoll_work, interval);
+	}
 
 	if (spec->gen.pcm_playback_hook)
 		spec->gen.pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_PREPARE);
@@ -186,7 +215,13 @@ static int cs_4208_playback_pcm_cleanup(struct hda_pcm_stream *hinfo,
 	cs4208_cur_stream_tag = 0;	/* no running stream to re-point on jack change */
 	cs4208_cur_format = 0;
 	cs4208_cur_substream = NULL;
-	snd_hda_codec_cleanup_stream(codec, hinfo->nid);
+	if (cs4208_jackpoll_owned) {
+		cs4208_jackpoll_owned = false;
+		WRITE_ONCE(codec->jackpoll_interval, 0);
+	}
+	/* Clean up both converters in case the route switched mid-stream. */
+	snd_hda_codec_cleanup_stream(codec, 0x02);
+	snd_hda_codec_cleanup_stream(codec, 0x04);
 	codec_dbg(codec, "cs_4208_playback_pcm_cleanup end");
 
 	return 0;
@@ -217,41 +252,68 @@ get_hda_cvt_setup_4208(struct hda_codec *codec, hda_nid_t nid)
 	return p;
 }
 
+/* Read-only cache invalidation (unlike get_hda_cvt_setup_4208, never calls
+ * snd_array_new()). Set clear_active when taking a converter offline. */
+static void cs_4208_invalidate_cvt(struct hda_codec *codec, hda_nid_t nid,
+				   bool clear_active)
+{
+	struct hda_cvt_setup *p;
+	int i;
+
+	for (i = 0; i < codec->cvt_setups.used; i++) {
+		p = snd_array_elem(&codec->cvt_setups, i);
+		if (p->nid == nid) {
+			p->stream_tag = 0;
+			p->channel_id = 0;
+			p->format_id = 0;
+			if (clear_active)
+				p->active = 0;
+			return;
+		}
+	}
+}
+
 static int cs_4208_playback_pcm_open(struct hda_pcm_stream *hinfo,
 				     struct hda_codec *codec,
 				     struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	int err;
 	int hp_pin_sense;
-	unsigned int hp_pin;
+	bool jack_changed;
 	codec_dbg(codec, "cs_4208_playback_pcm_open start");
 	codec_dbg(codec, "playback_pcm_open nid 0x%02x rates 0x%08x formats 0x%016llx\n",hinfo->nid,hinfo->rates,hinfo->formats);
-		cs4208_cur_substream = substream;
-		hp_pin = 0x10; // HP pin is Node 0x10
-		hp_pin_sense = snd_hda_jack_detect(codec, hp_pin);
-		cs4208_cur_hp = hp_pin_sense; // keep jack-callback in sync with open-path routing
-		codec_dbg(codec, "cs_4208_playback_pcm_open hp_pin_sense: %d", hp_pin_sense);
-		if (hp_pin_sense) { // output to headphones
-			codec_dbg(codec, "cs_4208_playback_pcm_open playing to headphones");
-			hinfo->nid = 0x02; // headphone converter (DAC) -> HP pin 0x10
-			runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000;
-			runtime->hw.rate_min = 44100;
-			runtime->hw.rate_max = 48000;
-			runtime->hw.channels_max = 2;
-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
-			err = headphones_a1534(codec);
-		} else { // output to speakers
-			codec_dbg(codec, "cs_4208_playback_pcm_open playing to speakers");
-			hinfo->nid = 0x04; // speaker converter (DAC) -> speaker pin 0x1d
-			runtime->hw.rates = SNDRV_PCM_RATE_44100;
-			runtime->hw.rate_min = 44100;
-			runtime->hw.rate_max = 44100;
-			snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_RATE, 44100, 44100);
-			runtime->hw.channels_max = 4;
-			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
-			cs_4208_play_speakers(codec, 0x00004013);
-		}
+
+	/* Force a fresh hardware sense (jackpoll is off while idle) and route
+	 * via cs_4208_apply_route() so pin 0x1d is muted on headphone open. */
+	mutex_lock(&codec->bus->prepare_mutex);
+	cs4208_cur_substream = substream;
+	snd_hda_jack_set_dirty_all(codec);
+	hp_pin_sense = snd_hda_jack_detect(codec, 0x10);
+	jack_changed = (hp_pin_sense != cs4208_cur_hp);
+	cs4208_cur_hp = hp_pin_sense;
+	cs4208_cur_stream_tag = 0;
+	if (hp_pin_sense) {
+		hinfo->nid = 0x02;
+		runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000;
+		runtime->hw.rate_min = 44100;
+		runtime->hw.rate_max = 48000;
+		runtime->hw.channels_max = 2;
+		runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
+	} else {
+		hinfo->nid = 0x04;
+		runtime->hw.rates = SNDRV_PCM_RATE_44100;
+		runtime->hw.rate_min = 44100;
+		runtime->hw.rate_max = 44100;
+		snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_RATE, 44100, 44100);
+		runtime->hw.channels_max = 4;
+		runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
+	}
+	codec_dbg(codec, "cs_4208_playback_pcm_open hp_pin_sense: %d", hp_pin_sense);
+	cs_4208_apply_route(codec, hp_pin_sense);
+	mutex_unlock(&codec->bus->prepare_mutex);
+	/* Update ALSA/PipeWire jack kctl if an idle plug/unplug missed unsol. */
+	if (jack_changed)
+		snd_hda_jack_report_sync(codec);
 	
 	//call_pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_OPEN);
 
@@ -490,10 +552,9 @@ void cs_4208_jack_unsol_event(struct hda_codec *codec, unsigned int res)
 
 #define cs_4208_free            snd_hda_gen_free
 
+/* Caller must hold codec->bus->prepare_mutex or run during codec resume. */
 static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 {
-	struct hda_cvt_setup *p;
-
 	if (hp) {				/* headphones plugged */
 		headphones_a1534(codec);
 		if (cs4208_cur_stream_tag) {
@@ -501,8 +562,7 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 			 * actually reprograms the live format - otherwise 0x02
 			 * keeps headphones_a1534()'s hardcoded format and plays
 			 * loud garbage until PipeWire's own reopen fixes it. */
-			p = get_hda_cvt_setup_4208(codec, 0x02);
-			p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
+			cs_4208_invalidate_cvt(codec, 0x02, false);
 			snd_hda_codec_setup_stream(codec, 0x02,
 						   cs4208_cur_stream_tag, 0,
 						   cs4208_cur_format);
@@ -513,6 +573,13 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 		snd_hda_codec_write(codec, 0x1d, 0,
 				    AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
 	} else {				/* back to speakers */
+		/* Disconnect HP DAC 0x02 and mute pin 0x10 first: leaving 0x02
+		 * in D0 on the live stream silences digital speaker converter 0x0a. */
+		snd_hda_codec_write(codec, 0x02, 0, AC_VERB_SET_CHANNEL_STREAMID, 0x00);
+		snd_hda_codec_write(codec, 0x02, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D3);
+		snd_hda_codec_write(codec, 0x10, 0, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
+		cs_4208_invalidate_cvt(codec, 0x02, true);
+
 		if (cs4208_cur_stream_tag && !(cs4208_cur_format & (1 << 14))) {
 			if (cs4208_cur_substream)
 				snd_pcm_stop_xrun(cs4208_cur_substream);
@@ -521,8 +588,10 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 		cs_4208_play_speakers(codec, (cs4208_cur_format & 0x70) == 0x30 ?
 					     0x00004033 : 0x00004013);
 		if (cs4208_cur_stream_tag) {
-			p = get_hda_cvt_setup_4208(codec, 0x04);
-			p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
+			snd_hda_codec_write(codec, 0x0a, 0,
+					    AC_VERB_SET_CHANNEL_STREAMID,
+					    cs4208_cur_stream_tag << 4);
+			cs_4208_invalidate_cvt(codec, 0x04, false);
 			snd_hda_codec_setup_stream(codec, 0x04,
 						   cs4208_cur_stream_tag, 0,
 						   cs4208_cur_format);
@@ -530,19 +599,30 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 	}
 }
 
-/* Unsolicited HP-jack handler: re-route speaker<->headphone for a *running*
- * stream. */
+/* Unsolicited/polled HP-jack handler: re-route speaker<->headphone for a
+ * *running* stream. Skip during PM transitions (cs_4208_resume() handles
+ * routing while in_pm is set) and power up before taking prepare_mutex to
+ * avoid deadlocking if an unsol event wakes a runtime-suspended codec. */
 static void cs_4208_hp_jack_callback(struct hda_codec *codec,
 				     struct hda_jack_callback *cb)
 {
-	int hp = snd_hda_jack_detect(codec, 0x10);
+	int hp;
 
+	if (snd_hdac_is_in_pm(&codec->core))
+		return;
+	if (snd_hda_power_up(codec) < 0)
+		goto out_pm;
+	mutex_lock(&codec->bus->prepare_mutex);
+	hp = snd_hda_jack_detect(codec, 0x10);
 	codec_dbg(codec, "cs_4208_hp_jack_callback hp=%d (prev=%d) tag=%u",
 		  hp, cs4208_cur_hp, cs4208_cur_stream_tag);
-	if (hp == cs4208_cur_hp)
-		return;
-	cs4208_cur_hp = hp;
-	cs_4208_apply_route(codec, hp);
+	if (hp != cs4208_cur_hp) {
+		cs4208_cur_hp = hp;
+		cs_4208_apply_route(codec, hp);
+	}
+	mutex_unlock(&codec->bus->prepare_mutex);
+out_pm:
+	snd_hda_power_down(codec);
 }
 
 static int cs_4208_init_explicit(struct hda_codec *codec)
@@ -563,7 +643,18 @@ static int cs_4208_init_explicit(struct hda_codec *codec)
 
 static void cs_4208_free_explicit(struct hda_codec *codec)
 {
-	kfree(codec->spec);
+	/* Stop active jackpoll before freeing spec (required on < 6.17 unbind),
+	 * and delegate to cs_free() so hda_gen allocations do not leak. */
+	if (cs4208_jackpoll_owned) {
+		cs4208_jackpoll_owned = false;
+		WRITE_ONCE(codec->jackpoll_interval, 0);
+	}
+	cancel_delayed_work_sync(&codec->jackpoll_work);
+	cs4208_cur_stream_tag = 0;
+	cs4208_cur_format = 0;
+	cs4208_cur_hp = -1;
+	cs4208_cur_substream = NULL;
+	cs_free(codec);
 }
 
 static int cs_4208_resume(struct hda_codec *codec)
