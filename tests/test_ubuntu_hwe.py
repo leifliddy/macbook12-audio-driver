@@ -108,7 +108,7 @@ class HweSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Invalid Ubuntu source"):
             hwe.source_files(f"Checksums-Sha256:\n {digest} 10 ../escape.diff.gz\nFiles:\n")
 
-    def test_dkms_staging_copies_helper_without_touching_system(self):
+    def _run_dkms_install(self, fake_dkms_script):
         repo = Path(__file__).resolve().parents[1]
         fixture_repo = self.root / "repo"
         fixture_repo.mkdir()
@@ -130,13 +130,39 @@ class HweSourceTests(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         fake_dkms = bin_dir / "dkms"
-        fake_dkms.write_text('#!/bin/sh\n[ "$1" != status ]\n')
+        fake_dkms.write_text(fake_dkms_script)
         fake_dkms.chmod(0o755)
         env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
         subprocess.run(["bash", str(fixture_repo / "dkms.sh"), "install"], env=env, check=True)
+        return repo, staged
+
+    def test_dkms_staging_copies_helper_without_touching_system(self):
+        repo, staged = self._run_dkms_install('#!/bin/sh\n[ "$1" != status ]\n')
         self.assertEqual((staged / "prepare.ubuntu-hwe.py").read_bytes(),
                          (repo / "prepare.ubuntu-hwe.py").read_bytes())
         self.assertTrue((staged / "prepare.cirrus.driver.sh").exists())
+
+    def test_dkms_reinstall_removes_existing_multi_kernel_module(self):
+        log = self.root / "dkms.log"
+        # Emit >64 KiB (pipe buffer) on status so a '| grep -q .' pipeline
+        # would deterministically hit SIGPIPE under 'set -o pipefail'.
+        self._run_dkms_install(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log}"\n'
+            'if [ "$1" = status ]; then\n'
+            '  i=0\n'
+            '  while [ "$i" -lt 2048 ]; do\n'
+            '    echo "macbook12-audio-driver/0.1, 7.0.0-$i-generic, x86_64: installed"\n'
+            '    i=$((i + 1))\n'
+            '  done\n'
+            'fi\n'
+        )
+        calls = log.read_text().splitlines()
+        remove_idx = next((i for i, c in enumerate(calls) if c.startswith("remove ") and "--all" in c), None)
+        install_idx = next((i for i, c in enumerate(calls) if c.startswith("install ")), None)
+        self.assertIsNotNone(remove_idx, calls)
+        self.assertIsNotNone(install_idx, calls)
+        self.assertLess(remove_idx, install_idx, calls)
 
     def test_reject_non_hwe_source(self):
         with self.assertRaisesRegex(RuntimeError, "Not an Ubuntu HWE"):

@@ -21,7 +21,7 @@ remove_driver() {
 }
 
 install_driver() {
-  if dkms status -m "$module_name" -v "$module_version" 2>/dev/null | grep -q .; then
+  if [[ -n "$(dkms status -m "$module_name" -v "$module_version" 2>/dev/null || true)" ]]; then
     dkms remove -m "$module_name" -v "$module_version" --all
   fi
 
