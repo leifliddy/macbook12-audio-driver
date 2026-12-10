@@ -18,14 +18,13 @@ table.insert(alsa_monitor.rules, {
   },
   apply_properties = {
     ["api.alsa.soft-mixer"] = true,
+    ["device.profile"] = "output:analog-surround-40+input:analog-stereo",
   },
 })
 
 table.insert(alsa_monitor.rules, {
-  matches = { { { "node.name", "equals", "alsa_output.pci-0000_00_1f.3.analog-stereo" } } },
+  matches = { { { "node.name", "equals", "alsa_output.pci-0000_00_1f.3.analog-surround-40" } } },
   apply_properties = {
-    ["audio.channels"] = 4,
-    ["audio.position"] = "[ FL FR RL RR ]",
     ["channelmix.upmix"] = true,
     ["channelmix.upmix-method"] = "simple",
     ["channelmix.lfe-cutoff"] = 0,
