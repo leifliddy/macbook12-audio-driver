@@ -16,8 +16,136 @@ struct hda_cvt_setup {
 	unsigned char dirty;    /* setups should be cleared */
 };
 static struct hda_cvt_setup *get_hda_cvt_setup_4208(struct hda_codec *codec, hda_nid_t nid);
-/* cs_4208_hp_jack_callback is defined further down, after get_hda_cvt_setup_4208,
- * which it needs to invalidate the converter format cache. */
+
+/* ---- Cold-boot EFI state snapshot (MacBook9,1 / MacBook10,1) ----
+ * Across ACPI S3 (S3D3cold), Apple EFI does not re-run on wake and CS4208
+ * reverts to silicon defaults (AFG SSID 0x10134208, pin defaults 0x10..0x22,
+ * vendor widget 0x24 TDM/routing coefs, and 0x0a channel count 0x00), which
+ * setup_a1534()/play_a1534() do not reprogram. Snapshot once at cold boot so
+ * any MacBook9,1/10,1 model restores its exact EFI values on S3/S4 wake. */
+#define CS4208_PIN_FIRST	0x10
+#define CS4208_PIN_LAST		0x22
+#define CS4208_PIN_COUNT	(CS4208_PIN_LAST - CS4208_PIN_FIRST + 1)
+#define CS4208_COEF_COUNT	0x40
+#define CS4208_VERB_SET_SSID_0	0x720
+
+static bool cs4208_boot_saved;
+static u32 cs4208_boot_ssid;
+static u32 cs4208_boot_pincfg[CS4208_PIN_COUNT];
+static u16 cs4208_boot_coefs[CS4208_COEF_COUNT];
+static u8 cs4208_boot_cvt0a_ch = 0x03;
+
+static void cs_4208_hp_jack_callback(struct hda_codec *codec,
+				     struct hda_jack_callback *cb);
+
+/* HDA SSID (0x720..0x723) and pin config default (0x71c..0x71f) are written
+ * one byte at a time via four consecutive verbs. */
+static void cs_4208_write_4bytes(struct hda_codec *codec, hda_nid_t nid,
+				 unsigned int base_verb, u32 val)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		snd_hda_codec_write(codec, nid, 0, base_verb + i,
+				    (val >> (8 * i)) & 0xff);
+}
+
+static void cs_4208_save_boot_state(struct hda_codec *codec)
+{
+	u32 ssid, val;
+	int i;
+
+	if (cs4208_boot_saved)
+		return;
+
+	snd_hda_codec_write(codec, codec->core.afg, 0,
+			    AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
+	ssid = snd_hda_codec_read(codec, codec->core.afg, 0,
+				  AC_VERB_GET_SUBSYSTEM_ID, 0);
+	/* Skip if EFI state was already lost (e.g. re-probed after S3). */
+	if (!ssid || ssid == 0x10134208 || ssid == (u32)-1)
+		return;
+
+	for (i = 0; i < CS4208_PIN_COUNT; i++) {
+		val = snd_hda_codec_read(codec, CS4208_PIN_FIRST + i, 0,
+					 AC_VERB_GET_CONFIG_DEFAULT, 0);
+		if (val == (u32)-1)
+			return;
+		cs4208_boot_pincfg[i] = val;
+	}
+
+	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0,
+			    AC_VERB_SET_PROC_STATE, 0x01);
+	for (i = 0; i < CS4208_COEF_COUNT; i++) {
+		val = cs_4208_vendor_coef_get(codec, i);
+		if (val == (u32)-1)
+			return;
+		cs4208_boot_coefs[i] = (u16)val;
+	}
+
+	/* 0x0a may still be in D3 at probe; wake it to read the EFI channel
+	 * count (default 0x03 = 4-ch TDM to match play_a1534_fmt() 0x4013/0x4033). */
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
+	val = snd_hda_codec_read(codec, 0x0a, 0, AC_VERB_GET_CVT_CHAN_COUNT, 0);
+	cs4208_boot_cvt0a_ch = (val > 0 && val <= 7) ? (u8)val : 0x03;
+	cs4208_boot_ssid = ssid;
+	cs4208_boot_saved = true;
+	codec_dbg(codec, "CS4208: saved EFI boot state (ssid=0x%08x, cvt0a_ch=%u)\n",
+		  cs4208_boot_ssid, cs4208_boot_cvt0a_ch);
+}
+
+static void cs_4208_restore_boot_state(struct hda_codec *codec)
+{
+	u32 cur;
+	int i;
+
+	if (!cs4208_boot_saved)
+		return;
+
+	cur = snd_hda_codec_read(codec, codec->core.afg, 0,
+				 AC_VERB_GET_SUBSYSTEM_ID, 0);
+	if (cur != (u32)-1 && cur != cs4208_boot_ssid)
+		cs_4208_write_4bytes(codec, codec->core.afg,
+				     CS4208_VERB_SET_SSID_0, cs4208_boot_ssid);
+
+	for (i = 0; i < CS4208_PIN_COUNT; i++) {
+		hda_nid_t nid = CS4208_PIN_FIRST + i;
+		cur = snd_hda_codec_read(codec, nid, 0,
+					 AC_VERB_GET_CONFIG_DEFAULT, 0);
+		if (cur != (u32)-1 && cur != cs4208_boot_pincfg[i])
+			cs_4208_write_4bytes(codec, nid,
+					     AC_VERB_SET_CONFIG_DEFAULT_BYTES_0,
+					     cs4208_boot_pincfg[i]);
+	}
+
+	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0,
+			    AC_VERB_SET_PROC_STATE, 0x01);
+	for (i = 0; i < CS4208_COEF_COUNT; i++) {
+		if (i == 0x1f) /* live clock/PLL status register */
+			continue;
+		cur = cs_4208_vendor_coef_get(codec, i);
+		if (cur != (u32)-1 && (u16)cur != cs4208_boot_coefs[i])
+			cs_4208_vendor_coef_set(codec, i, cs4208_boot_coefs[i]);
+	}
+
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
+			    cs4208_boot_cvt0a_ch);
+	codec_dbg(codec, "CS4208: restored EFI boot state (ssid=0x%08x, cvt0a_ch=%u)\n",
+		  cs4208_boot_ssid, cs4208_boot_cvt0a_ch);
+}
+
+/* Set 0x0a 4-ch TDM count before play_a1534_fmt() programs 0x4013/0x4033,
+ * and re-apply after in case its D3->D0 toggle clears it. */
+static void cs_4208_play_speakers(struct hda_codec *codec, unsigned int spk_fmt)
+{
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
+			    cs4208_boot_cvt0a_ch);
+	play_a1534_fmt(codec, spk_fmt);
+	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
+			    cs4208_boot_cvt0a_ch);
+}
 
 static int cs_4208_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 					struct hda_codec *codec,
@@ -39,7 +167,7 @@ static int cs_4208_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 	}
 	snd_hda_codec_setup_stream(codec, hinfo->nid, stream_tag, 0, format);
 	if (!cs4208_cur_hp)
-		play_a1534_fmt(codec, (format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
+		cs_4208_play_speakers(codec, (format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
 
 	if (spec->gen.pcm_playback_hook)
 		spec->gen.pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_PREPARE);
@@ -122,7 +250,7 @@ static int cs_4208_playback_pcm_open(struct hda_pcm_stream *hinfo,
 			snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_RATE, 44100, 44100);
 			runtime->hw.channels_max = 4;
 			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
-			err = play_a1534(codec);
+			cs_4208_play_speakers(codec, 0x00004013);
 		}
 	
 	//call_pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_OPEN);
@@ -298,6 +426,11 @@ static int cs_4208_build_controls_explicit(struct hda_codec *codec)
 	if (retval < 0)
 		return retval;
 
+	/* Register the HP-jack callback once per probe (not in init_explicit,
+	 * which runs on every resume and would reset cs4208_cur_hp). */
+	cs4208_cur_hp = -1;
+	snd_hda_jack_detect_enable_callback(codec, 0x10, cs_4208_hp_jack_callback);
+
 	codec_dbg(codec, "cs_4208_build_controls_explicit end");
 	return 0;
 }
@@ -357,20 +490,9 @@ void cs_4208_jack_unsol_event(struct hda_codec *codec, unsigned int res)
 
 #define cs_4208_free            snd_hda_gen_free
 
-/* Unsolicited HP-jack handler: re-route speaker<->headphone for a *running*
- * stream. Defined here (not at the top) because it needs get_hda_cvt_setup_4208
- * to invalidate the converter format cache before re-pointing the stream. */
-static void cs_4208_hp_jack_callback(struct hda_codec *codec,
-				     struct hda_jack_callback *cb)
+static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 {
 	struct hda_cvt_setup *p;
-	int hp = snd_hda_jack_detect(codec, 0x10);
-
-	codec_dbg(codec, "cs_4208_hp_jack_callback hp=%d (prev=%d) tag=%u",
-		  hp, cs4208_cur_hp, cs4208_cur_stream_tag);
-	if (hp == cs4208_cur_hp)
-		return;
-	cs4208_cur_hp = hp;
 
 	if (hp) {				/* headphones plugged */
 		headphones_a1534(codec);
@@ -396,7 +518,8 @@ static void cs_4208_hp_jack_callback(struct hda_codec *codec,
 				snd_pcm_stop_xrun(cs4208_cur_substream);
 			return;
 		}
-		play_a1534_fmt(codec, (cs4208_cur_format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
+		cs_4208_play_speakers(codec, (cs4208_cur_format & 0x70) == 0x30 ?
+					     0x00004033 : 0x00004013);
 		if (cs4208_cur_stream_tag) {
 			p = get_hda_cvt_setup_4208(codec, 0x04);
 			p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
@@ -405,6 +528,21 @@ static void cs_4208_hp_jack_callback(struct hda_codec *codec,
 						   cs4208_cur_format);
 		}
 	}
+}
+
+/* Unsolicited HP-jack handler: re-route speaker<->headphone for a *running*
+ * stream. */
+static void cs_4208_hp_jack_callback(struct hda_codec *codec,
+				     struct hda_jack_callback *cb)
+{
+	int hp = snd_hda_jack_detect(codec, 0x10);
+
+	codec_dbg(codec, "cs_4208_hp_jack_callback hp=%d (prev=%d) tag=%u",
+		  hp, cs4208_cur_hp, cs4208_cur_stream_tag);
+	if (hp == cs4208_cur_hp)
+		return;
+	cs4208_cur_hp = hp;
+	cs_4208_apply_route(codec, hp);
 }
 
 static int cs_4208_init_explicit(struct hda_codec *codec)
@@ -419,11 +557,6 @@ static int cs_4208_init_explicit(struct hda_codec *codec)
 	if (retval < 0)
 		return retval;
 
-	/* Enable live speaker<->headphone switching: fire cs_4208_hp_jack_callback
-	 * on every plug/unplug interrupt from the HP pin (0x10). */
-	cs4208_cur_hp = -1;
-	snd_hda_jack_detect_enable_callback(codec, 0x10, cs_4208_hp_jack_callback);
-
 	codec_dbg(codec, "cs_4208_init_explicit end");
 	return 0;
 }
@@ -435,31 +568,47 @@ static void cs_4208_free_explicit(struct hda_codec *codec)
 
 static int cs_4208_resume(struct hda_codec *codec)
 {
-	int err;
+	int pm_event = codec->core.dev.power.power_state.event;
+	bool system_sleep = (pm_event != PM_EVENT_ON && pm_event != PM_EVENT_THAW);
+	int err, hp;
 
-	/* The A1534 speaker amplifiers behind vendor widget 0x24 lose their
-	 * configuration across a system sleep.  With no .resume callback the
-	 * core only re-runs init + regmap sync, which restores the codec but
-	 * not the amps, leaving the speakers silent until the next module
-	 * probe (i.e. reboot).  Replay the probe-time amp bring-up first,
-	 * mirroring the boot order of cs4208_probe().
-	 *
-	 * Runtime resume from power_save idle does not drop amp power, so
-	 * skip the ~1000-verb replay there: power_state is PMSG_ON during a
-	 * plain runtime resume and PMSG_RESUME/RESTORE after S3/S4 (also for
-	 * a deferred first wake after sleep, via hda_codec_pm_complete()). */
+	/* Replay EFI boot-state restore + setup_a1534() only after S3/S4 sleep,
+	 * skipping plain runtime resume (PM_EVENT_ON) and S4 image save thaw
+	 * (PM_EVENT_THAW). Also check for a reset AFG SSID in case the codec
+	 * lost power without a sleep event (or on older kernels). */
+	if (!system_sleep && cs4208_boot_saved) {
+		u32 cur_ssid = snd_hda_codec_read(codec, codec->core.afg, 0,
+						  AC_VERB_GET_SUBSYSTEM_ID, 0);
+		if (cur_ssid != (u32)-1 && cur_ssid != cs4208_boot_ssid)
+			system_sleep = true;
+	}
+
+	if (system_sleep) {
+		/* Mirror the cold-boot probe order: restore EFI state and run
+		 * setup_a1534() before cs_init() and regmap sync. */
+		cs_4208_restore_boot_state(codec);
+		setup_a1534(codec);
+		/* setup_a1534() ends by putting AFG (0x01) into D3. */
+		snd_hda_codec_write(codec, codec->core.afg, 0,
+				    AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
+	}
+
 	err = cs_4208_init_explicit(codec);
 	if (err < 0)
 		return err;
 
 	snd_hda_regmap_sync(codec);
-	setup_a1534(codec);
-	if (snd_hda_jack_detect(codec, 0x10))
-		headphones_a1534(codec);
-	else
-		play_a1534(codec);
-	return 0;
 
+	/* Re-sense pin 0x10 and apply jack-aware routing so waking with
+	 * headphones plugged in does not force playback back to speakers. */
+	snd_hda_jack_set_dirty_all(codec);
+	hp = snd_hda_jack_detect(codec, 0x10);
+	if (system_sleep || hp != cs4208_cur_hp) {
+		cs4208_cur_hp = hp;
+		cs_4208_apply_route(codec, hp);
+	}
+
+	return 0;
 }
 
 // real def is CONFIG_PM

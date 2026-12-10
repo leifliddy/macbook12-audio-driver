@@ -790,6 +790,7 @@ static int patch_cs4208(struct hda_codec *codec)
 	spec->gen.out_vol_mask = 1ULL << 0x10;
 
 	//mb9-specific
+	cs_4208_save_boot_state(codec);
 	err = setup_a1534(codec);
 	err = play_a1534(codec);
 	codec->patch_ops = cs_4208_patch_ops_explicit;

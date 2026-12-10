@@ -732,6 +732,7 @@ static int cs4208_probe(struct hda_codec *codec)
 	spec->gen.out_vol_mask = 1ULL << 0x10;
 
 	//mb9-specific
+	cs_4208_save_boot_state(codec);
 	err = setup_a1534(codec);
 	err = play_a1534(codec);
 	hda_codec_to_driver(codec)->ops = &cs_4208_codec_ops;
