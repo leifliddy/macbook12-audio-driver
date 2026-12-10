@@ -6,6 +6,16 @@
 static unsigned int cs4208_cur_stream_tag;	/* running PCM stream tag (0 = none) */
 static unsigned int cs4208_cur_format;		/* running PCM HDA format word */
 static int cs4208_cur_hp = -1;			/* last HP jack state (-1 = unknown) */
+static struct snd_pcm_substream *cs4208_cur_substream;
+struct hda_cvt_setup {
+	hda_nid_t nid;
+	u8 stream_tag;
+	u8 channel_id;
+	u16 format_id;
+	unsigned char active;   /* cvt is currently used */
+	unsigned char dirty;    /* setups should be cleared */
+};
+static struct hda_cvt_setup *get_hda_cvt_setup_4208(struct hda_codec *codec, hda_nid_t nid);
 /* cs_4208_hp_jack_callback is defined further down, after get_hda_cvt_setup_4208,
  * which it needs to invalidate the converter format cache. */
 
@@ -17,9 +27,19 @@ static int cs_4208_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 {
 	struct cs_spec *spec = codec->spec;
 	codec_dbg(codec, "cs_4208_playback_pcm_prepare start");
+	struct hda_cvt_setup *p;
+
 	cs4208_cur_stream_tag = stream_tag;	/* cache for live jack re-pointing */
 	cs4208_cur_format = format;
+	p = get_hda_cvt_setup_4208(codec, hinfo->nid);
+	if (p) {
+		p->stream_tag = 0;
+		p->channel_id = 0;
+		p->format_id = 0;
+	}
 	snd_hda_codec_setup_stream(codec, hinfo->nid, stream_tag, 0, format);
+	if (!cs4208_cur_hp)
+		play_a1534_fmt(codec, (format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
 
 	if (spec->gen.pcm_playback_hook)
 		spec->gen.pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_PREPARE);
@@ -36,6 +56,8 @@ static int cs_4208_playback_pcm_cleanup(struct hda_pcm_stream *hinfo,
 	//struct cs_spec *spec = codec->spec;
 	codec_dbg(codec, "cs_4208_playback_pcm_cleanup start");
 	cs4208_cur_stream_tag = 0;	/* no running stream to re-point on jack change */
+	cs4208_cur_format = 0;
+	cs4208_cur_substream = NULL;
 	snd_hda_codec_cleanup_stream(codec, hinfo->nid);
 	codec_dbg(codec, "cs_4208_playback_pcm_cleanup end");
 
@@ -49,14 +71,6 @@ static int cs_4208_playback_pcm_cleanup(struct hda_pcm_stream *hinfo,
 /*
  * audio-converter setup caches
  */
-struct hda_cvt_setup {
-	hda_nid_t nid;
-	u8 stream_tag;
-	u8 channel_id;
-	u16 format_id;
-	unsigned char active;   /* cvt is currently used */
-	unsigned char dirty;    /* setups should be cleared */
-};
 /* get or create a cache entry for the given audio converter NID */
 static struct hda_cvt_setup *
 get_hda_cvt_setup_4208(struct hda_codec *codec, hda_nid_t nid)
@@ -79,11 +93,13 @@ static int cs_4208_playback_pcm_open(struct hda_pcm_stream *hinfo,
 				     struct hda_codec *codec,
 				     struct snd_pcm_substream *substream)
 {
+	struct snd_pcm_runtime *runtime = substream->runtime;
 	int err;
 	int hp_pin_sense;
 	unsigned int hp_pin;
 	codec_dbg(codec, "cs_4208_playback_pcm_open start");
 	codec_dbg(codec, "playback_pcm_open nid 0x%02x rates 0x%08x formats 0x%016llx\n",hinfo->nid,hinfo->rates,hinfo->formats);
+		cs4208_cur_substream = substream;
 		hp_pin = 0x10; // HP pin is Node 0x10
 		hp_pin_sense = snd_hda_jack_detect(codec, hp_pin);
 		cs4208_cur_hp = hp_pin_sense; // keep jack-callback in sync with open-path routing
@@ -91,10 +107,21 @@ static int cs_4208_playback_pcm_open(struct hda_pcm_stream *hinfo,
 		if (hp_pin_sense) { // output to headphones
 			codec_dbg(codec, "cs_4208_playback_pcm_open playing to headphones");
 			hinfo->nid = 0x02; // headphone converter (DAC) -> HP pin 0x10
+			runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000;
+			runtime->hw.rate_min = 44100;
+			runtime->hw.rate_max = 48000;
+			runtime->hw.channels_max = 2;
+			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
 			err = headphones_a1534(codec);
 		} else { // output to speakers
 			codec_dbg(codec, "cs_4208_playback_pcm_open playing to speakers");
 			hinfo->nid = 0x04; // speaker converter (DAC) -> speaker pin 0x1d
+			runtime->hw.rates = SNDRV_PCM_RATE_44100;
+			runtime->hw.rate_min = 44100;
+			runtime->hw.rate_max = 44100;
+			snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_RATE, 44100, 44100);
+			runtime->hw.channels_max = 4;
+			runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
 			err = play_a1534(codec);
 		}
 	
@@ -118,9 +145,9 @@ static const struct hda_pcm_stream cs4208_pcm_analog_playback = {
 	.substreams = 1,
 	.channels_min = 2,
 	.channels_max = 4,
-	.rates = SNDRV_PCM_RATE_44100,
-	.formats = SNDRV_PCM_FMTBIT_S16_LE, //|SNDRV_PCM_FMTBIT_S24_LE
-	.maxbps = 16, // 32 before
+	.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	.maxbps = 24,
 	.ops = {
  		.open = cs_4208_playback_pcm_open,
 		.prepare = cs_4208_playback_pcm_prepare,
@@ -364,7 +391,12 @@ static void cs_4208_hp_jack_callback(struct hda_codec *codec,
 		snd_hda_codec_write(codec, 0x1d, 0,
 				    AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
 	} else {				/* back to speakers */
-		play_a1534(codec);
+		if (cs4208_cur_stream_tag && !(cs4208_cur_format & (1 << 14))) {
+			if (cs4208_cur_substream)
+				snd_pcm_stop_xrun(cs4208_cur_substream);
+			return;
+		}
+		play_a1534_fmt(codec, (cs4208_cur_format & 0x70) == 0x30 ? 0x00004033 : 0x00004013);
 		if (cs4208_cur_stream_tag) {
 			p = get_hda_cvt_setup_4208(codec, 0x04);
 			p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
@@ -422,7 +454,10 @@ static int cs_4208_resume(struct hda_codec *codec)
 
 	snd_hda_regmap_sync(codec);
 	setup_a1534(codec);
-	play_a1534(codec);
+	if (snd_hda_jack_detect(codec, 0x10))
+		headphones_a1534(codec);
+	else
+		play_a1534(codec);
 	return 0;
 
 }
