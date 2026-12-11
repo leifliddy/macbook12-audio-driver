@@ -497,6 +497,15 @@ static int cs_4208_build_controls_explicit(struct hda_codec *codec)
 	return 0;
 }
 
+static const struct snd_pcm_chmap_elem cs4208_a1534_chmaps[] = {
+	{ .channels = 2,
+	  .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR } },
+	{ .channels = 4,
+	  .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_RR,
+		   SNDRV_CHMAP_RL, SNDRV_CHMAP_FR } },
+	{ }
+};
+
 int cs_4208_build_pcms_explicit(struct hda_codec *codec)
 {
 	int retval;
@@ -525,6 +534,7 @@ int cs_4208_build_pcms_explicit(struct hda_codec *codec)
 	info->stream[SNDRV_PCM_STREAM_PLAYBACK] = cs4208_pcm_analog_playback;
 	info->stream[SNDRV_PCM_STREAM_PLAYBACK].nid = 0x04; // 0x04 is for speakers 0x02 is for headphones
 	info->stream[SNDRV_PCM_STREAM_PLAYBACK].channels_max = 4;
+	info->stream[SNDRV_PCM_STREAM_PLAYBACK].chmap = cs4208_a1534_chmaps;
 
 	info->pcm_type = HDA_PCM_TYPE_AUDIO;
 

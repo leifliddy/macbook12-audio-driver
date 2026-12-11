@@ -48,16 +48,41 @@ done
 
 cd "$script_dir"
 
+install_wireplumber_conf() {
+  (( EUID == 0 )) || return 0
+  command -v wireplumber >/dev/null 2>&1 || return 0
+  local wp_ver major minor
+  wp_ver="$(wireplumber --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+  major="${wp_ver%%.*}"
+  minor="${wp_ver#*.}"
+  if [[ -n "$major" ]] && (( major > 0 || (major == 0 && minor >= 5) )); then
+    install -D -m 0644 "$script_dir/contrib/wireplumber/wireplumber.conf.d/51-macbook-cs4208-softvol.conf" \
+      /etc/wireplumber/wireplumber.conf.d/51-macbook-cs4208-softvol.conf
+  elif [[ "$major" == "0" && "$minor" == "4" ]]; then
+    install -D -m 0644 "$script_dir/contrib/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua" \
+      /etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua
+  fi
+}
+
+remove_wireplumber_conf() {
+  (( EUID == 0 )) || return 0
+  rm -f /etc/wireplumber/wireplumber.conf.d/51-macbook-cs4208-softvol.conf \
+        /etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua
+}
+
 case "$action" in
   install)
     "$script_dir/dkms.sh" install
+    install_wireplumber_conf
     ;;
   remove)
     "$script_dir/dkms.sh" remove
+    remove_wireplumber_conf
     ;;
   manual)
     "$script_dir/prepare.cirrus.driver.sh" "$kernel_release"
     make KERNELRELEASE="$kernel_release"
     make KERNELRELEASE="$kernel_release" install
+    install_wireplumber_conf
     ;;
 esac

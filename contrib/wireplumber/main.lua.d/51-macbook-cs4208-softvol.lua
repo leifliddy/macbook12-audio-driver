@@ -27,6 +27,7 @@ table.insert(alsa_monitor.rules, {
   apply_properties = {
     ["channelmix.upmix"] = true,
     ["channelmix.upmix-method"] = "simple",
+    ["audio.position"] = "FL,RR,RL,FR",
     ["channelmix.lfe-cutoff"] = 0,
   },
 })

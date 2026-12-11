@@ -102,56 +102,6 @@ sudo reboot
 ```
 </details>
 
-### 3. Speaker volume (required)
-
-The internal speaker has **no usable hardware volume control** — the codec's only
-analog amplifier is wired to the headphone path. PipeWire therefore has to apply
-volume in software for this card. **Without this step the volume slider appears
-to do nothing on the speakers.**
-
-Check your WirePlumber version first:
-```bash
-wireplumber --version
-```
-
-**WirePlumber 0.5+** (most current distros) — create
-`/etc/wireplumber/wireplumber.conf.d/51-macbook-cs4208-softvol.conf`:
-```
-monitor.alsa.rules = [
-  {
-    matches = [ { device.name = "alsa_card.pci-0000_00_1f.3" } ]
-    actions = { update-props = { api.alsa.soft-mixer = true } }
-  }
-]
-```
-
-**WirePlumber 0.4** — create
-`/etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua`:
-```lua
-table.insert(alsa_monitor.rules, {
-  matches = {
-    { { "device.name", "equals", "alsa_card.pci-0000_00_1f.3" } },
-  },
-  apply_properties = {
-    ["api.alsa.soft-mixer"] = true,
-  },
-})
-```
-
-Copy-paste-ready versions of both live in [`contrib/wireplumber/`](contrib/wireplumber).
-
-Then pin the hardware amps to full, persist them, and restart WirePlumber:
-```bash
-amixer -c0 sset Master 100% unmute
-sudo alsactl store
-systemctl --user restart wireplumber
-```
-
-> [!NOTE]
-> On these MacBooks the audio controller is at PCI `00:1f.3`, which is what the
-> config matches. If yours differs, find the card name with
-> `wpctl status` or `pactl list cards short`.
-
 ## Verifying
 
 ```bash
