@@ -808,6 +808,7 @@ static const struct hda_codec_ops cs_4208_codec_ops = {
 	.init = cs_4208_init_explicit,
 	.unsol_event = snd_hda_jack_unsol_event,
 	.stream_pm = snd_hda_gen_stream_pm,
+	.suspend = cs_4208_suspend,
 	.resume = cs_4208_resume,
 };
 

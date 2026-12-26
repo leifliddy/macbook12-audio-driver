@@ -8,6 +8,13 @@ static unsigned int cs4208_cur_format;		/* running PCM HDA format word */
 static int cs4208_cur_hp = -1;			/* last HP jack state (-1 = unknown) */
 static struct snd_pcm_substream *cs4208_cur_substream;
 static bool cs4208_jackpoll_owned;		/* true when we set jackpoll_interval */
+/* HP jack state the headphone path was last set up for by a replay of
+ * headphones_a1534(); -1 = unknown, e.g. after the codec slept.  With the
+ * route already set up the replay is skipped: the trace cycles the whole
+ * codec through D3, which pops into a running capture and resets the headset
+ * block. */
+static int cs4208_route_hp = -1;
+static void cs_4208_rearm_capture_cvt(struct hda_codec *codec, hda_nid_t nid);
 struct hda_cvt_setup {
 	hda_nid_t nid;
 	u8 stream_tag;
@@ -562,11 +569,46 @@ void cs_4208_jack_unsol_event(struct hda_codec *codec, unsigned int res)
 
 #define cs_4208_free            snd_hda_gen_free
 
+/* headphones_a1534()/play_a1534() cycle the AFG through D3, which clears the
+ * stream id of the capture converters while the core's hda_cvt_setup cache
+ * still believes the tag is programmed. Re-arm the cache and, for a live
+ * capture stream, reprogram the converter so the mic keeps recording. */
+static void cs_4208_rearm_capture_cvt(struct hda_codec *codec, hda_nid_t nid)
+{
+	struct hda_cvt_setup *p = get_hda_cvt_setup_4208(codec, nid);
+	unsigned int tag, fmt;
+
+	if (!p)
+		return;
+	tag = p->stream_tag;
+	fmt = p->format_id;
+	p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
+	if (p->active && tag) {
+		codec_dbg(codec, "cs_4208_rearm_capture_cvt nid 0x%02x tag=%u fmt=0x%x", nid, tag, fmt);
+		snd_hda_codec_setup_stream(codec, nid, tag, 0, fmt);
+	}
+}
+
+static int cs_4208_suspend(struct hda_codec *codec)
+{
+	cs4208_route_hp = -1;
+	return 0;
+}
+
 /* Caller must hold codec->bus->prepare_mutex or run during codec resume. */
 static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 {
 	if (hp) {				/* headphones plugged */
-		headphones_a1534(codec);
+		bool replay = cs4208_route_hp != 1;
+
+		if (replay) {
+			headphones_a1534(codec);
+			cs4208_route_hp = 1;
+			/* the trace cycled the AFG through D3: a running capture
+			 * has lost its stream tag, see cs_4208_rearm_capture_cvt() */
+			cs_4208_rearm_capture_cvt(codec, 0x06);	/* internal mic ADC */
+			cs_4208_rearm_capture_cvt(codec, 0x07);	/* external mic ADC */
+		}
 		if (cs4208_cur_stream_tag) {
 			/* Invalidate the cached converter setup so setup_stream
 			 * actually reprograms the live format - otherwise 0x02
@@ -589,6 +631,7 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 		snd_hda_codec_write(codec, 0x02, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D3);
 		snd_hda_codec_write(codec, 0x10, 0, AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
 		cs_4208_invalidate_cvt(codec, 0x02, true);
+		cs4208_route_hp = 0;
 
 		if (cs4208_cur_stream_tag && !(cs4208_cur_format & (1 << 14))) {
 			if (cs4208_cur_substream)
@@ -597,6 +640,8 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 		}
 		cs_4208_play_speakers(codec, (cs4208_cur_format & 0x70) == 0x30 ?
 					     0x00004033 : 0x00004013);
+		cs_4208_rearm_capture_cvt(codec, 0x06);
+		cs_4208_rearm_capture_cvt(codec, 0x07);
 		if (cs4208_cur_stream_tag) {
 			snd_hda_codec_write(codec, 0x0a, 0,
 					    AC_VERB_SET_CHANNEL_STREAMID,
@@ -663,6 +708,7 @@ static void cs_4208_free_explicit(struct hda_codec *codec)
 	cs4208_cur_stream_tag = 0;
 	cs4208_cur_format = 0;
 	cs4208_cur_hp = -1;
+	cs4208_route_hp = -1;
 	cs4208_cur_substream = NULL;
 	cs_free(codec);
 }
@@ -688,6 +734,7 @@ static int cs_4208_resume(struct hda_codec *codec)
 		/* Mirror the cold-boot probe order: restore EFI state and run
 		 * setup_a1534() before cs_init() and regmap sync. */
 		cs_4208_restore_boot_state(codec);
+		cs4208_route_hp = -1;
 		setup_a1534(codec);
 		/* setup_a1534() ends by putting AFG (0x01) into D3. */
 		snd_hda_codec_write(codec, codec->core.afg, 0,
@@ -723,5 +770,6 @@ static const struct hda_codec_ops cs_4208_patch_ops_explicit = {
 	 * stream callback so capture wakes ADC 0x06 before programming its stream
 	 * tag and format; without it the ADC remains in D3 and DMA never advances. */
 	.stream_pm = snd_hda_gen_stream_pm,
+	.suspend = cs_4208_suspend,
 	.resume = cs_4208_resume,
 };
