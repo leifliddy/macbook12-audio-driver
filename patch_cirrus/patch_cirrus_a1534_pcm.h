@@ -152,12 +152,6 @@ static void cs_4208_restore_boot_state(struct hda_codec *codec)
 
 /* Set 0x0a 4-ch TDM count before play_a1534_fmt() programs 0x4013/0x4033,
  * and re-apply after in case its D3->D0 toggle clears it. */
-/* 0x0a speaker format: 4-ch TDM, with the bit depth and the base rate (44.1 or 48 kHz) of the live stream. */
-static unsigned int cs_4208_spk_fmt(unsigned int format)
-{
-	return (format & 0x4000) | ((format & 0x70) == 0x30 ? 0x33 : 0x13);
-}
-
 static void cs_4208_play_speakers(struct hda_codec *codec, unsigned int spk_fmt)
 {
 	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_POWER_STATE, AC_PWRST_D0);
@@ -198,7 +192,8 @@ static int cs_4208_playback_pcm_prepare(struct hda_pcm_stream *hinfo,
 	if (hinfo->nid == 0x04) {
 		/* Program 0x0a 16/24-bit 4-ch TDM format and bind it to the live
 		 * stream_tag (play_a1534_fmt() hardcodes stream tag 1). */
-		cs_4208_play_speakers(codec, cs_4208_spk_fmt(format));
+		cs_4208_play_speakers(codec, (format & 0x70) == 0x30 ?
+					     0x00004033 : 0x00004013);
 		if (stream_tag)
 			snd_hda_codec_write(codec, 0x0a, 0,
 					    AC_VERB_SET_CHANNEL_STREAMID,
@@ -317,9 +312,10 @@ static int cs_4208_playback_pcm_open(struct hda_pcm_stream *hinfo,
 		runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
 	} else {
 		hinfo->nid = 0x04;
-		runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000;
+		runtime->hw.rates = SNDRV_PCM_RATE_44100;
 		runtime->hw.rate_min = 44100;
-		runtime->hw.rate_max = 48000;
+		runtime->hw.rate_max = 44100;
+		snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_RATE, 44100, 44100);
 		runtime->hw.channels_max = 4;
 		runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
 	}
@@ -1226,7 +1222,8 @@ static void cs_4208_apply_route(struct hda_codec *codec, int hp)
 				snd_pcm_stop_xrun(cs4208_cur_substream);
 			return;
 		}
-		cs_4208_play_speakers(codec, cs_4208_spk_fmt(cs4208_cur_format ? cs4208_cur_format : 0x4011));
+		cs_4208_play_speakers(codec, (cs4208_cur_format & 0x70) == 0x30 ?
+					     0x00004033 : 0x00004013);
 		cs_4208_rearm_capture_cvt(codec, 0x06);
 		cs_4208_rearm_capture_cvt(codec, 0x07);
 		if (cs4208_cur_stream_tag) {
