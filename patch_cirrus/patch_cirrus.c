@@ -16,6 +16,7 @@
 #include "hda_auto_parser.h"
 #include "hda_jack.h"
 #include "hda_generic.h"
+#include "patch_cirrus_a1534_headset.h"
 
 /*
  */
@@ -47,6 +48,9 @@ struct cs_spec {
 	// till sometime after the first play
 	struct timespec64 first_play_time;
 	int playing;
+
+	/* A1534 headset microphone, see cs4208_hs_*() in patch_cirrus_a1534_pcm.h */
+	struct cs4208_hs hs;
 };
 
 /* available models with CS420x */
@@ -177,6 +181,7 @@ static void cs_automute(struct hda_codec *codec)
 		else
 			spec->gpio_data =
 				spec->gpio_eapd_hp | spec->gpio_eapd_speaker;
+		spec->gpio_data |= spec->hs.gpio_fets;
 		snd_hda_codec_write(codec, 0x01, 0,
 				    AC_VERB_SET_GPIO_DATA, spec->gpio_data);
 	}
@@ -780,6 +785,14 @@ static int patch_cs4208(struct hda_codec *codec)
 	struct cs_spec *spec;
 	int err;
 
+	/* The codec device outlives a driver rebind and keeps the fixup chosen
+	 * by the previous driver, whose table may be gone with its module;
+	 * snd_hda_pick_fixup() would then keep that stale pointer.  Start
+	 * clean. */
+	codec->fixup_id = HDA_FIXUP_ID_NOT_SET;
+	codec->fixup_list = NULL;
+	codec->fixup_name = NULL;
+
 	spec = cs_alloc_spec(codec, CS4208_VENDOR_NID);
 	if (!spec)
 		return -ENOMEM;
@@ -788,6 +801,15 @@ static int patch_cs4208(struct hda_codec *codec)
 	spec->gen.automute_hook = cs_automute;
 	/* exclude NID 0x10 (HP) from output volumes due to different steps */
 	spec->gen.out_vol_mask = 1ULL << 0x10;
+
+	/* As on the CS4206/4207, an ADC has one input amplifier whatever its
+	 * connection index.  Without this the amp cache holds one value per
+	 * index, "Capture" drives only the selected one and the others stay at
+	 * their initial mute; every regcache sync then writes them all and the
+	 * last one, a mute, is what the chip keeps.  Seen on ADC 0x07 (three
+	 * inputs): the headset microphone was digital silence.  (Found by Igor
+	 * Chicherin for the MacBookPro11,x.) */
+	codec->single_adc_amp = 1;
 
 	//mb9-specific
 	cs_4208_save_boot_state(codec);
@@ -801,6 +823,8 @@ static int patch_cs4208(struct hda_codec *codec)
 			   cs4208_fixups);
 	snd_hda_apply_fixup(codec, HDA_FIXUP_ACT_PRE_PROBE);
 
+	cs4208_hs_pre_probe(codec);
+
 	snd_hda_override_wcaps(codec, 0x18,
 			       get_wcaps(codec, 0x18) | AC_WCAP_STEREO);
 	cs4208_fix_amp_caps(codec, 0x18);
@@ -812,6 +836,7 @@ static int patch_cs4208(struct hda_codec *codec)
 		goto error;
 
 	snd_hda_apply_fixup(codec, HDA_FIXUP_ACT_PROBE);
+	cs4208_hs_probe(codec);
 
 	return 0;
 
