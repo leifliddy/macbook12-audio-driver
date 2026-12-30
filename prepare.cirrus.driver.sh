@@ -31,7 +31,6 @@ cd "$script_dir"
 build_dir="$script_dir/build"
 patch_dir="$script_dir/patch_cirrus"
 hda_dir="$build_dir/hda"
-base_url="https://cdn.kernel.org/pub/linux/kernel/v${major_version}.x"
 
 if [[ -n ${MACBOOK12_AUDIO_KERNEL_CACHE:-} ]]; then
   cache_dir="$MACBOOK12_AUDIO_KERNEL_CACHE"
@@ -41,15 +40,25 @@ else
   cache_dir="$build_dir"
 fi
 
+# Official upstream first, then mirrors. curl's speed limit makes a throttled
+# mirror fail over instead of downloading at a few KB/s for hours.
+mirror_roots=(
+  "https://cdn.kernel.org/pub/linux/kernel"
+  "https://mirrors.ustc.edu.cn/kernel.org/linux/kernel"
+  "https://mirrors.aliyun.com/linux-kernel"
+  "https://mirrors.tuna.tsinghua.edu.cn/kernel"
+)
+
 download() {
   local url="$1"
   local destination="$2"
 
   if command -v curl >/dev/null; then
-    curl --fail --location --retry 3 --silent --show-error \
-      --output "$destination" "$url"
+    curl --fail --location --retry 2 --connect-timeout 15 \
+      --speed-time 30 --speed-limit 10240 \
+      --silent --show-error --output "$destination" "$url"
   elif command -v wget >/dev/null; then
-    wget --quiet --tries=3 --output-document="$destination" "$url"
+    wget --quiet --tries=2 --timeout=30 --output-document="$destination" "$url"
   else
     echo "Install curl or wget to download the matching kernel source." >&2
     return 127
@@ -58,9 +67,17 @@ download() {
 
 refresh_checksums() {
   local partial="$checksums.part"
+  local root
   rm -f "$partial"
-  download "$base_url/sha256sums.asc" "$partial"
-  mv "$partial" "$checksums"
+  for root in "${mirror_roots[@]}"; do
+    if download "$root/v${major_version}.x/sha256sums.asc" "$partial" && [[ -s $partial ]]; then
+      mv "$partial" "$checksums"
+      return 0
+    fi
+    rm -f "$partial"
+  done
+  echo "Could not download sha256sums.asc" >&2
+  return 1
 }
 
 checksum_for() {
@@ -177,20 +194,27 @@ else
 
     if [[ $actual_sha256 != "$expected_sha256" ]]; then
       partial_archive="$candidate_archive.part"
-      rm -f "$partial_archive"
-      echo "Downloading $archive_name"
-      if ! download "$base_url/$archive_name" "$partial_archive"; then
+      downloaded=0
+      for root in "${mirror_roots[@]}"; do
         rm -f "$partial_archive"
+        echo "Downloading $archive_name from $root"
+        if ! download "$root/v${major_version}.x/$archive_name" "$partial_archive"; then
+          continue
+        fi
+
+        actual_sha256="$(sha256sum "$partial_archive" | awk '{ print $1 }')"
+        if [[ $actual_sha256 != "$expected_sha256" ]]; then
+          echo "SHA-256 verification failed for $archive_name from $root" >&2
+          continue
+        fi
+        mv "$partial_archive" "$candidate_archive"
+        downloaded=1
+        break
+      done
+      rm -f "$partial_archive"
+      if (( ! downloaded )); then
         continue
       fi
-
-      actual_sha256="$(sha256sum "$partial_archive" | awk '{ print $1 }')"
-      if [[ $actual_sha256 != "$expected_sha256" ]]; then
-        rm -f "$partial_archive"
-        echo "SHA-256 verification failed for $archive_name" >&2
-        exit 3
-      fi
-      mv "$partial_archive" "$candidate_archive"
     fi
 
     archive="$candidate_archive"
